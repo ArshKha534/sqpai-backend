@@ -1,3 +1,4 @@
+import math
 import os
 import pickle
 import pandas as pd
@@ -17,17 +18,32 @@ with open(MODEL_PATH, 'rb') as f:
 with open(SCALER_PATH, 'rb') as f:
     scaler = pickle.load(f)
 
-# --- SCORE WEIGHTS ---
-# Each factor can move the final 1-10 score by at most this many points, up or down.
-STRESS_MAX = 5.0
-SLEEP_MAX = 5.0
-AGE_MAX = 2.0
-GENDER_MAX = 2.0
+# --- SCORING ---
+# Stress and sleep decide the score. Each earns 0 to 4.5 points on top of 1:
+#   good   -> 4.5 points
+#   normal -> 4.0 points
+#   bad    -> 0 points
+# so both good = 10, one bad + one normal = 5, both bad = 1.
+POINTS_GOOD = 4.5
+POINTS_NORMAL = 4.0
 
-# The AI's prediction sets the starting point, but is kept within this many
-# points of the middle of the scale so it can't overpower the factors above.
+# Stress levels (1-10) for each category
+STRESS_GOOD_MAX = 3     # 1-3 is good
+STRESS_NORMAL = 5       # 5 is normal
+STRESS_BAD_MIN = 8      # 8-10 is bad
+
+# Sleep: hours away from the ideal for the user's age group
+SLEEP_GOOD_BAND = 0.4   # within 40% of the healthy range's half-width = good
+SLEEP_BAD_EXTRA = 1.5   # this many hours outside the healthy range = bad
+
+# Age, gender and the AI only nudge results that fall in between the
+# targets above, by this many points at most in total. Results of exactly
+# 10, 5 and 1 are never moved.
+NUDGE_AGE = 0.4
+NUDGE_GENDER = 0.3
+NUDGE_AI = 0.3
 SCORE_CENTER = 5.5
-AI_BASELINE_MAX = 1.0
+ANCHOR_SCORES = (1, 5, 10)
 
 
 def healthy_sleep_range(age):
@@ -47,37 +63,62 @@ def clamp(value, low, high):
     return max(low, min(high, value))
 
 
-def stress_adjustment(stress):
-    """+5 at stress 1, -5 at stress 10, straight line in between."""
+def interpolate(x, x0, y0, x1, y1):
+    """Straight line from (x0, y0) to (x1, y1), flat outside it."""
+    if x1 == x0:
+        return y1
+    t = clamp((x - x0) / (x1 - x0), 0, 1)
+    return y0 + (y1 - y0) * t
+
+
+def stress_points(stress):
+    """4.5 for stress 1-3, 4.0 at stress 5, 0 at stress 8 and above."""
     stress = clamp(stress, 1, 10)
-    return STRESS_MAX * (5.5 - stress) / 4.5
+    if stress <= STRESS_NORMAL:
+        return interpolate(stress, STRESS_GOOD_MAX, POINTS_GOOD, STRESS_NORMAL, POINTS_NORMAL)
+    return interpolate(stress, STRESS_NORMAL, POINTS_NORMAL, STRESS_BAD_MIN, 0.0)
 
 
-def sleep_adjustment(hours, age):
-    """+5 at the middle of the healthy range for the user's age, falling to -5
-    once sleep is far outside that range (too little or too much)."""
+def sleep_points(hours, age):
+    """4.5 near the ideal hours for the user's age, 4.0 at the edge of the
+    healthy range (e.g. 7 h or 9.5 h for adults), 0 once sleep is 1.5 h
+    outside that range (too little or too much)."""
     min_healthy, max_healthy = healthy_sleep_range(age)
     ideal = (min_healthy + max_healthy) / 2
     half_width = (max_healthy - min_healthy) / 2
-    worst_distance = half_width * 2 + 0.5  # hours away from ideal that scores -5
     distance = abs(hours - ideal)
-    return SLEEP_MAX - 2 * SLEEP_MAX * clamp(distance / worst_distance, 0, 1)
+    good_edge = half_width * SLEEP_GOOD_BAND
+    if distance <= half_width:
+        return interpolate(distance, good_edge, POINTS_GOOD, half_width, POINTS_NORMAL)
+    return interpolate(distance, half_width, POINTS_NORMAL, half_width + SLEEP_BAD_EXTRA, 0.0)
 
 
-def age_adjustment(age):
-    """Sleep quality tends to decline with age: +2 at 18 and under,
-    -2 at 80 and over, straight line in between."""
-    return AGE_MAX - 2 * AGE_MAX * clamp((age - 18) / (80 - 18), 0, 1)
+def age_nudge(age):
+    """Sleep quality tends to decline with age: +0.4 at 18 and under,
+    -0.4 at 80 and over, straight line in between."""
+    return interpolate(age, 18, NUDGE_AGE, 80, -NUDGE_AGE)
 
 
-def gender_adjustment(gender):
+def gender_nudge(gender):
     """Follows the direction the trained model learned (slightly higher
     quality for women in the training data). Unknown values have no effect."""
     if gender == "Female":
-        return GENDER_MAX
+        return NUDGE_GENDER
     if gender == "Male":
-        return -GENDER_MAX
+        return -NUDGE_GENDER
     return 0.0
+
+
+def ai_nudge(ai_score):
+    """The neural network's prediction, relative to the middle of the scale."""
+    return clamp(ai_score - SCORE_CENTER, -NUDGE_AI, NUDGE_AI)
+
+
+def nudge_strength(core_score):
+    """0 on the target scores (10, 5, 1), rising to full strength 1 point
+    away from them, so nudges only shape the results in between."""
+    distance = min(abs(core_score - anchor) for anchor in ANCHOR_SCORES)
+    return clamp(distance, 0, 1)
 
 
 def ai_expected_score(hours, gender, age, stress):
@@ -137,24 +178,28 @@ def predict():
         if user_hours > 24 or user_hours < 0 or user_age < 0 or user_age > 120:
             return jsonify({"quality": "1/10 (Error: Input values physically impossible)"})
 
-        # AI baseline, kept near the middle of the scale
-        ai_score = ai_expected_score(user_hours, user_gender, user_age, user_stress)
-        baseline = SCORE_CENTER + clamp(ai_score - SCORE_CENTER, -AI_BASELINE_MAX, AI_BASELINE_MAX)
+        # Stress and sleep decide the score
+        stress = stress_points(user_stress)
+        sleep = sleep_points(user_hours, user_age)
+        core_score = 1 + stress + sleep
 
-        adjustments = {
-            "stress": stress_adjustment(user_stress),
-            "sleep": sleep_adjustment(user_hours, user_age),
-            "age": age_adjustment(user_age),
-            "gender": gender_adjustment(user_gender),
+        # Age, gender and the AI nudge only the in-between results
+        ai_score = ai_expected_score(user_hours, user_gender, user_age, user_stress)
+        strength = nudge_strength(core_score)
+        nudges = {
+            "age": age_nudge(user_age) * strength,
+            "gender": gender_nudge(user_gender) * strength,
+            "ai": ai_nudge(ai_score) * strength,
         }
 
-        final_score = int(round(clamp(baseline + sum(adjustments.values()), 1, 10)))
+        final_score = int(math.floor(clamp(core_score + sum(nudges.values()), 1, 10) + 0.5))
 
         return jsonify({
             "quality": f"{final_score}/10",
             "breakdown": {
-                "ai_baseline": round(baseline, 2),
-                **{name: round(value, 2) for name, value in adjustments.items()},
+                "stress_points": round(stress, 2),
+                "sleep_points": round(sleep, 2),
+                **{f"{name}_nudge": round(value, 2) for name, value in nudges.items()},
             },
         })
 
